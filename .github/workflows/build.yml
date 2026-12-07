@@ -1,0 +1,131 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+
+      - name: Generate and configure the Android project
+        run: |
+          flutter create --platforms=android --org com.gacharya --project-name where_did_i_park .
+          rm -f test/widget_test.dart
+          python3 tool/patch_platforms.py
+          flutter pub get
+
+      - run: flutter test
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.WDIP_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "WDIP_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No signing key secret; building with the debug key."
+          fi
+
+      - name: Build APK
+        env:
+          WDIP_KEYSTORE_PASSWORD: ${{ secrets.WDIP_KEYSTORE_PASSWORD }}
+          WDIP_KEY_ALIAS: ${{ secrets.WDIP_KEY_ALIAS }}
+        run: |
+          VERSION=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)
+          STAMP=$(TZ=Australia/Melbourne date +%H%M%d%m%Y)   # e.g. 060005122026
+          CODE=$(TZ=Australia/Melbourne date +%y%j%H%M)       # Android versionCode, always increasing
+          flutter build apk --release \
+            --build-name="$VERSION" --build-number="$CODE" \
+            --dart-define=APP_VERSION="$VERSION" --dart-define=BUILD_STAMP="$STAMP" --dart-define=BUILD_CODE="$CODE"
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/WhereDidIPark-$VERSION-$STAMP.apk"
+          echo "APK_NAME=WhereDidIPark-$VERSION-$STAMP" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "STAMP=$STAMP" >> "$GITHUB_ENV"
+          echo "CODE=$CODE" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: dist/*.apk
+
+      - name: Put the latest APK on the apk branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/apk" && cp dist/*.apk "$RUNNER_TEMP/apk/" && cd "$RUNNER_TEMP/apk"
+          git init -q -b apk
+          git config user.name "Ganesh Acharya"
+          git config user.email "292970586+theganeshlife@users.noreply.github.com"
+          git add . && git commit -qm "Where Did I Park? $VERSION"
+          git push -q -f "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" apk
+
+      - name: Publish a release for a new version
+        if: env.WDIP_KEYSTORE != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Raise the version in pubspec.yaml to publish a new one."
+            exit 0
+          fi
+          printf '{"version":"%s","build":"%s","code":%s,"apk":"%s.apk"}\n' "$VERSION" "$STAMP" "$CODE" "$APK_NAME" > dist/version.json
+          awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          gh release create "$TAG" dist/*.apk dist/version.json \
+            --title "Where Did I Park? $VERSION" --notes-file notes.md --target "$GITHUB_SHA"
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+
+      - name: Generate and configure the web project
+        run: |
+          flutter create --platforms=web --org com.gacharya --project-name where_did_i_park .
+          rm -f test/widget_test.dart
+          python3 tool/patch_platforms.py
+          flutter pub get
+
+      - name: Build the web app
+        run: |
+          VERSION=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)
+          STAMP=$(TZ=Australia/Melbourne date +%H%M%d%m%Y)
+          flutter build web --release --base-href /where-did-i-park/ \
+            --dart-define=APP_VERSION="$VERSION" --dart-define=BUILD_STAMP="$STAMP"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  pages:
+    needs: web
+    runs-on: ubuntu-latest
+    # Needs Settings → Pages → Source: GitHub Actions; until then this step is skipped quietly.
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
